@@ -1,0 +1,1669 @@
+/*
+ * Copyright 2014-2026 Andrew Gaul <andrew@gaul.org>
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.gaul.s3proxy;
+
+// SigV2 (AWS Signature Version 2) tests were removed in the AWS SDK v2
+// migration: v2 has no public SigV2 path for S3.  The proxy still
+// implements SigV2 and is exercised via the v1 jclouds backend.
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
+
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.URI;
+import java.security.KeyManagementException;
+import java.security.NoSuchAlgorithmException;
+import java.security.cert.X509Certificate;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Random;
+
+import javax.net.ssl.HostnameVerifier;
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLSession;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509TrustManager;
+
+import com.google.common.collect.ImmutableList;
+import com.google.common.io.ByteSource;
+
+import org.assertj.core.api.Fail;
+import org.jclouds.ContextBuilder;
+import org.jclouds.blobstore.BlobStore;
+import org.jclouds.blobstore.BlobStoreContext;
+import org.jclouds.rest.HttpClient;
+import org.jspecify.annotations.Nullable;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Disabled;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.awscore.exception.AwsServiceException;
+import software.amazon.awssdk.core.ResponseInputStream;
+import software.amazon.awssdk.core.exception.SdkClientException;
+import software.amazon.awssdk.core.sync.RequestBody;
+import software.amazon.awssdk.http.SdkHttpConfigurationOption;
+import software.amazon.awssdk.http.apache5.Apache5HttpClient;
+import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.S3Configuration;
+import software.amazon.awssdk.services.s3.model.BucketCannedACL;
+import software.amazon.awssdk.services.s3.model.ChecksumAlgorithm;
+import software.amazon.awssdk.services.s3.model.CompletedMultipartUpload;
+import software.amazon.awssdk.services.s3.model.CompletedPart;
+import software.amazon.awssdk.services.s3.model.CreateMultipartUploadResponse;
+import software.amazon.awssdk.services.s3.model.GetObjectAclResponse;
+import software.amazon.awssdk.services.s3.model.GetObjectResponse;
+import software.amazon.awssdk.services.s3.model.Grant;
+import software.amazon.awssdk.services.s3.model.Grantee;
+import software.amazon.awssdk.services.s3.model.HeadObjectResponse;
+import software.amazon.awssdk.services.s3.model.ListObjectsResponse;
+import software.amazon.awssdk.services.s3.model.ListObjectsV2Response;
+import software.amazon.awssdk.services.s3.model.NoSuchBucketException;
+import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
+import software.amazon.awssdk.services.s3.model.ObjectCannedACL;
+import software.amazon.awssdk.services.s3.model.Permission;
+import software.amazon.awssdk.services.s3.model.PutObjectResponse;
+import software.amazon.awssdk.services.s3.model.S3Exception;
+import software.amazon.awssdk.services.s3.model.StorageClass;
+import software.amazon.awssdk.services.s3.model.Tagging;
+import software.amazon.awssdk.services.s3.model.Type;
+import software.amazon.awssdk.services.s3.model.UploadPartCopyResponse;
+import software.amazon.awssdk.services.s3.model.UploadPartResponse;
+import software.amazon.awssdk.services.s3.presigner.S3Presigner;
+import software.amazon.awssdk.services.s3.presigner.model.GetObjectPresignRequest;
+import software.amazon.awssdk.services.s3.presigner.model.PresignedGetObjectRequest;
+import software.amazon.awssdk.utils.AttributeMap;
+
+public final class AwsSdkTest {
+    static {
+        disableSslVerification();
+    }
+
+    private static final ByteSource BYTE_SOURCE = ByteSource.wrap(new byte[1]);
+    private static final long MINIMUM_MULTIPART_SIZE = 5 * 1024 * 1024;
+    private static final int MINIO_PORT = 9000;
+    private static final int LOCALSTACK_PORT = 4566;
+    private static final String ALL_USERS_GROUP =
+            "http://acs.amazonaws.com/groups/global/AllUsers";
+
+    private URI s3Endpoint;
+    private URI s3EndpointUri;
+    private S3Proxy s3Proxy;
+    private BlobStoreContext context;
+    private URI blobStoreEndpoint;
+    private String blobStoreType;
+    private String containerName;
+    private AwsBasicCredentials awsCreds;
+    private S3Client client;
+    private String servicePath;
+
+    @BeforeEach
+    public void setUp() throws Exception {
+        TestUtils.S3ProxyLaunchInfo info = TestUtils.startS3Proxy(
+                System.getProperty("s3proxy.test.conf", "s3proxy.conf"));
+        awsCreds = AwsBasicCredentials.create(info.getS3Identity(),
+                info.getS3Credential());
+        context = info.getBlobStore().getContext();
+        s3Proxy = info.getS3Proxy();
+        s3Endpoint = info.getSecureEndpoint();
+        servicePath = info.getServicePath();
+        s3EndpointUri = URI.create(s3Endpoint.toString() + servicePath);
+        client = buildClient(awsCreds);
+
+        containerName = createRandomContainerName();
+        info.getBlobStore().createContainerInLocation(null, containerName);
+
+        blobStoreEndpoint = URI.create(
+                context.unwrap().getProviderMetadata().getEndpoint());
+        blobStoreType = context.unwrap().getProviderMetadata().getId();
+    }
+
+    @AfterEach
+    public void tearDown() throws Exception {
+        if (client != null) {
+            client.close();
+        }
+        if (s3Proxy != null) {
+            s3Proxy.stop();
+        }
+        if (context != null) {
+            context.getBlobStore().deleteContainer(containerName);
+            context.close();
+        }
+    }
+
+    private S3Client buildClient(AwsBasicCredentials creds) {
+        return buildClient(StaticCredentialsProvider.create(creds));
+    }
+
+    private S3Client buildClient(AwsCredentialsProvider creds) {
+        var attributeMap = AttributeMap.builder()
+                .put(SdkHttpConfigurationOption.TRUST_ALL_CERTIFICATES, true)
+                .build();
+        return S3Client.builder()
+                .credentialsProvider(creds)
+                .region(Region.US_EAST_1)
+                .endpointOverride(s3EndpointUri)
+                .httpClient(Apache5HttpClient.builder()
+                        .buildWithDefaults(attributeMap))
+                .serviceConfiguration(S3Configuration.builder()
+                        .pathStyleAccessEnabled(true)
+                        .build())
+                .build();
+    }
+
+    private S3Presigner buildPresigner() {
+        return S3Presigner.builder()
+                .credentialsProvider(StaticCredentialsProvider.create(awsCreds))
+                .region(Region.US_EAST_1)
+                .endpointOverride(s3EndpointUri)
+                .serviceConfiguration(S3Configuration.builder()
+                        .pathStyleAccessEnabled(true)
+                        .build())
+                .build();
+    }
+
+    private void putBlob(String bucket, String key, ByteSource source)
+            throws Exception {
+        client.putObject(b -> b.bucket(bucket).key(key),
+                RequestBody.fromInputStream(source.openStream(),
+                        source.size()));
+    }
+
+    @Test
+    public void testAwsV4Signature() throws Exception {
+        putBlob(containerName, "foo", BYTE_SOURCE);
+
+        try (ResponseInputStream<GetObjectResponse> object = client.getObject(
+                b -> b.bucket(containerName).key("foo"))) {
+            assertThat(object.response().contentLength()).isEqualTo(
+                    BYTE_SOURCE.size());
+            try (InputStream expected = BYTE_SOURCE.openStream()) {
+                assertThat((InputStream) object).hasSameContentAs(expected);
+            }
+        }
+    }
+
+    @Test
+    public void testAwsV4SignatureChunkedSigned() throws Exception {
+        // chunkedEncodingEnabled is true by default in v2.
+        putBlob(containerName, "foo", BYTE_SOURCE);
+
+        try (ResponseInputStream<GetObjectResponse> object = client.getObject(
+                b -> b.bucket(containerName).key("foo"))) {
+            assertThat(object.response().contentLength()).isEqualTo(
+                    BYTE_SOURCE.size());
+            try (InputStream expected = BYTE_SOURCE.openStream()) {
+                assertThat((InputStream) object).hasSameContentAs(expected);
+            }
+        }
+    }
+
+    @Test
+    public void testAwsV4SignatureNonChunked() throws Exception {
+        client.close();
+        var attributeMap = AttributeMap.builder()
+                .put(SdkHttpConfigurationOption.TRUST_ALL_CERTIFICATES, true)
+                .build();
+        client = S3Client.builder()
+                .credentialsProvider(StaticCredentialsProvider.create(awsCreds))
+                .region(Region.US_EAST_1)
+                .endpointOverride(s3EndpointUri)
+                .httpClient(Apache5HttpClient.builder()
+                        .buildWithDefaults(attributeMap))
+                .serviceConfiguration(S3Configuration.builder()
+                        .pathStyleAccessEnabled(true)
+                        .chunkedEncodingEnabled(false)
+                        .build())
+                .build();
+
+        putBlob(containerName, "foo", BYTE_SOURCE);
+
+        try (ResponseInputStream<GetObjectResponse> object = client.getObject(
+                b -> b.bucket(containerName).key("foo"))) {
+            assertThat(object.response().contentLength()).isEqualTo(
+                    BYTE_SOURCE.size());
+            try (InputStream expected = BYTE_SOURCE.openStream()) {
+                assertThat((InputStream) object).hasSameContentAs(expected);
+            }
+        }
+    }
+
+    // v1's withPayloadSigningEnabled(false) has no clean v2 SDK equivalent;
+    // the UNSIGNED-PAYLOAD path is still exercised via the anonymous client
+    // in AwsSdkAnonymousTest.
+
+    @Test
+    public void testAwsV4SignatureBadIdentity() throws Exception {
+        client.close();
+        client = buildClient(AwsBasicCredentials.create("bad-access-key",
+                awsCreds.secretAccessKey()));
+
+        try {
+            putBlob(containerName, "foo", BYTE_SOURCE);
+            Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+        } catch (S3Exception e) {
+            assertThat(e.awsErrorDetails().errorCode())
+                    .isEqualTo("InvalidAccessKeyId");
+        }
+    }
+
+    @Test
+    public void testAwsV4SignatureBadCredential() throws Exception {
+        client.close();
+        client = buildClient(AwsBasicCredentials.create(
+                awsCreds.accessKeyId(), "bad-secret-key"));
+
+        try {
+            putBlob(containerName, "foo", BYTE_SOURCE);
+            Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+        } catch (S3Exception e) {
+            assertThat(e.awsErrorDetails().errorCode())
+                    .isEqualTo("SignatureDoesNotMatch");
+        }
+    }
+
+    @Test
+    public void testAwsV4UrlSigning() throws Exception {
+        String blobName = "foo";
+        putBlob(containerName, blobName, BYTE_SOURCE);
+
+        URI url;
+        try (S3Presigner presigner = buildPresigner()) {
+            PresignedGetObjectRequest presigned = presigner.presignGetObject(
+                    GetObjectPresignRequest.builder()
+                            .signatureDuration(Duration.ofHours(1))
+                            .getObjectRequest(b -> b.bucket(containerName)
+                                    .key(blobName))
+                            .build());
+            url = presigned.url().toURI();
+        }
+
+        try (InputStream actual = url.toURL().openStream();
+                InputStream expected = BYTE_SOURCE.openStream()) {
+            assertThat(actual).hasSameContentAs(expected);
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = ChecksumAlgorithm.class,
+            names = {"CRC32", "CRC32_C", "SHA1", "SHA256"})
+    public void testPutObjectWithChecksumAlgorithm(ChecksumAlgorithm algorithm)
+            throws Exception {
+        var key = "testPutObjectChecksum-" + algorithm.toString();
+        var byteSource = TestUtils.randomByteSource().slice(0, 1024);
+        client.putObject(b -> b.bucket(containerName).key(key)
+                        .checksumAlgorithm(algorithm),
+                RequestBody.fromBytes(byteSource.read()));
+    }
+
+    @Test
+    public void testMultipartCopy() throws Exception {
+        assumeTrue(!blobStoreType.equals("azureblob-sdk"));
+        // B2 requires two parts to issue an MPU
+        assumeTrue(!blobStoreType.equals("b2"));
+
+        String sourceBlobName = "testMultipartCopy-source";
+        String targetBlobName = "testMultipartCopy-target";
+
+        putBlob(containerName, sourceBlobName, BYTE_SOURCE);
+
+        CreateMultipartUploadResponse initResult = client.createMultipartUpload(
+                b -> b.bucket(containerName).key(targetBlobName));
+        String uploadId = initResult.uploadId();
+
+        long lastByte = BYTE_SOURCE.size() - 1;
+        UploadPartCopyResponse copyResult = client.uploadPartCopy(b -> b
+                .sourceBucket(containerName)
+                .sourceKey(sourceBlobName)
+                .destinationBucket(containerName)
+                .destinationKey(targetBlobName)
+                .uploadId(uploadId)
+                .copySourceRange("bytes=0-" + lastByte)
+                .partNumber(1));
+
+        client.completeMultipartUpload(b -> b
+                .bucket(containerName).key(targetBlobName).uploadId(uploadId)
+                .multipartUpload(CompletedMultipartUpload.builder()
+                        .parts(CompletedPart.builder()
+                                .partNumber(1)
+                                .eTag(copyResult.copyPartResult().eTag())
+                                .build())
+                        .build()));
+
+        try (ResponseInputStream<GetObjectResponse> object = client.getObject(
+                b -> b.bucket(containerName).key(targetBlobName))) {
+            assertThat(object.response().contentLength()).isEqualTo(
+                    BYTE_SOURCE.size());
+            try (InputStream expected = BYTE_SOURCE.openStream()) {
+                assertThat((InputStream) object).hasSameContentAs(expected);
+            }
+        }
+    }
+
+    @Test
+    public void testBigMultipartUpload() throws Exception {
+        String key = "multipart-upload";
+        long partSize = MINIMUM_MULTIPART_SIZE;
+        long size = partSize + 1;
+        ByteSource byteSource = TestUtils.randomByteSource().slice(0, size);
+
+        CreateMultipartUploadResponse initResponse = client.createMultipartUpload(
+                b -> b.bucket(containerName).key(key));
+        String uploadId = initResponse.uploadId();
+
+        ByteSource byteSource1 = byteSource.slice(0, partSize);
+        UploadPartResponse part1 = client.uploadPart(b -> b
+                .bucket(containerName).key(key).uploadId(uploadId)
+                .partNumber(1),
+                RequestBody.fromInputStream(byteSource1.openStream(),
+                        byteSource1.size()));
+
+        ByteSource byteSource2 = byteSource.slice(partSize, size - partSize);
+        UploadPartResponse part2 = client.uploadPart(b -> b
+                .bucket(containerName).key(key).uploadId(uploadId)
+                .partNumber(2),
+                RequestBody.fromInputStream(byteSource2.openStream(),
+                        byteSource2.size()));
+
+        client.completeMultipartUpload(b -> b
+                .bucket(containerName).key(key).uploadId(uploadId)
+                .multipartUpload(CompletedMultipartUpload.builder()
+                        .parts(
+                                CompletedPart.builder().partNumber(1)
+                                        .eTag(part1.eTag()).build(),
+                                CompletedPart.builder().partNumber(2)
+                                        .eTag(part2.eTag()).build())
+                        .build()));
+
+        try (ResponseInputStream<GetObjectResponse> object = client.getObject(
+                b -> b.bucket(containerName).key(key))) {
+            assertThat(object.response().contentLength()).isEqualTo(size);
+            try (InputStream expected = byteSource.openStream()) {
+                assertThat((InputStream) object).hasSameContentAs(expected);
+            }
+        }
+    }
+
+    @Test
+    public void testMultipartUploadReplace() throws Exception {
+        String key = "multipart-upload";
+        long partSize = MINIMUM_MULTIPART_SIZE;
+        long size = partSize + 1;
+        ByteSource byteSource = TestUtils.randomByteSource().slice(0, size);
+
+        // Create
+        CreateMultipartUploadResponse initResponse1 =
+                client.createMultipartUpload(
+                        b -> b.bucket(containerName).key(key));
+        String uploadId1 = initResponse1.uploadId();
+
+        ByteSource byteSource1 = byteSource.slice(0, partSize);
+        UploadPartResponse part1 = client.uploadPart(b -> b
+                .bucket(containerName).key(key).uploadId(uploadId1)
+                .partNumber(1),
+                RequestBody.fromInputStream(byteSource1.openStream(),
+                        byteSource1.size()));
+
+        client.completeMultipartUpload(b -> b
+                .bucket(containerName).key(key).uploadId(uploadId1)
+                .multipartUpload(CompletedMultipartUpload.builder()
+                        .parts(CompletedPart.builder().partNumber(1)
+                                .eTag(part1.eTag()).build())
+                        .build()));
+
+        // Replace
+        CreateMultipartUploadResponse initResponse2 =
+                client.createMultipartUpload(
+                        b -> b.bucket(containerName).key(key));
+        String uploadId2 = initResponse2.uploadId();
+
+        ByteSource byteSource2 = byteSource.slice(partSize, size - partSize);
+        UploadPartResponse part2 = client.uploadPart(b -> b
+                .bucket(containerName).key(key).uploadId(uploadId2)
+                .partNumber(1),
+                RequestBody.fromInputStream(byteSource2.openStream(),
+                        byteSource2.size()));
+
+        client.completeMultipartUpload(b -> b
+                .bucket(containerName).key(key).uploadId(uploadId2)
+                .multipartUpload(CompletedMultipartUpload.builder()
+                        .parts(CompletedPart.builder().partNumber(1)
+                                .eTag(part2.eTag()).build())
+                        .build()));
+
+        try (ResponseInputStream<GetObjectResponse> object = client.getObject(
+                b -> b.bucket(containerName).key(key))) {
+            assertThat(object.response().contentLength()).isEqualTo(
+                    byteSource2.size());
+            try (InputStream expected = byteSource2.openStream()) {
+                assertThat((InputStream) object).hasSameContentAs(expected);
+            }
+        }
+    }
+
+    // TODO: testMultipartUploadConditionalCopy
+
+    @Test
+    public void testUpdateBlobXmlAcls() throws Exception {
+        assumeTrue(!Quirks.NO_BLOB_ACCESS_CONTROL.contains(blobStoreType));
+        assumeTrue(blobStoreEndpoint.getPort() != MINIO_PORT);
+
+        String blobName = "testUpdateBlobXmlAcls-blob";
+        putBlob(containerName, blobName, BYTE_SOURCE);
+
+        GetObjectAclResponse acl = client.getObjectAcl(
+                b -> b.bucket(containerName).key(blobName));
+
+        var withRead = new ArrayList<>(acl.grants());
+        withRead.add(Grant.builder()
+                .grantee(Grantee.builder().type(Type.GROUP)
+                        .uri(ALL_USERS_GROUP).build())
+                .permission(Permission.READ)
+                .build());
+        client.putObjectAcl(b -> b.bucket(containerName).key(blobName)
+                .accessControlPolicy(p -> p.owner(acl.owner())
+                        .grants(withRead)));
+        assertThat(client.getObjectAcl(
+                b -> b.bucket(containerName).key(blobName)).grants())
+                .containsExactlyInAnyOrderElementsOf(withRead);
+
+        client.putObjectAcl(b -> b.bucket(containerName).key(blobName)
+                .accessControlPolicy(p -> p.owner(acl.owner())
+                        .grants(acl.grants())));
+        assertThat(client.getObjectAcl(
+                b -> b.bucket(containerName).key(blobName)).grants())
+                .containsExactlyInAnyOrderElementsOf(acl.grants());
+
+        var withWrite = new ArrayList<>(acl.grants());
+        withWrite.add(Grant.builder()
+                .grantee(Grantee.builder().type(Type.GROUP)
+                        .uri(ALL_USERS_GROUP).build())
+                .permission(Permission.WRITE)
+                .build());
+        try {
+            client.putObjectAcl(b -> b.bucket(containerName).key(blobName)
+                    .accessControlPolicy(p -> p.owner(acl.owner())
+                            .grants(withWrite)));
+            Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+        } catch (S3Exception e) {
+            assertThat(e.awsErrorDetails().errorCode())
+                    .isEqualTo("NotImplemented");
+        }
+    }
+
+    @Test
+    public void testUnicodeObject() throws Exception {
+        String blobName = "ŪņЇЌœđЗ/☺ unicode € rocks ™";
+        putBlob(containerName, blobName, BYTE_SOURCE);
+
+        HeadObjectResponse metadata = client.headObject(
+                b -> b.bucket(containerName).key(blobName));
+        assertThat(metadata).isNotNull();
+
+        ListObjectsResponse listing = client.listObjects(
+                b -> b.bucket(containerName));
+        assertThat(listing.contents()).hasSize(1);
+        assertThat(listing.contents().get(0).key()).isEqualTo(blobName);
+    }
+
+    @Test
+    public void testSpecialCharacters() throws Exception {
+        // TODO: fixed in jclouds 2.6.1
+        assumeTrue(blobStoreEndpoint.getPort() != MINIO_PORT);
+        assumeTrue(blobStoreEndpoint.getPort() != LOCALSTACK_PORT);
+
+        String prefix = "special !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~";
+        if (blobStoreType.equals("azureblob") ||
+                blobStoreType.equals("azureblob-sdk") ||
+                blobStoreType.equals("b2")) {
+            prefix = prefix.replace("\\", "");
+        }
+        if (blobStoreType.equals("azureblob") ||
+                blobStoreType.equals("azureblob-sdk")) {
+            // Avoid blob names that end with a dot (.), a forward slash (/), or
+            // a sequence or combination of the two.
+            prefix = prefix.replace("./", "/") + ".";
+        }
+        String blobName = prefix + "foo";
+        putBlob(containerName, blobName, BYTE_SOURCE);
+
+        String prefixForList = prefix;
+        ListObjectsResponse listing = client.listObjects(
+                b -> b.bucket(containerName).prefix(prefixForList));
+        assertThat(listing.contents()).hasSize(1);
+        assertThat(listing.contents().get(0).key()).isEqualTo(blobName);
+    }
+
+    @Test
+    public void testAtomicMpuAbort() throws Exception {
+        String key = "testAtomicMpuAbort";
+        putBlob(containerName, key, BYTE_SOURCE);
+
+        CreateMultipartUploadResponse initResponse = client.createMultipartUpload(
+                b -> b.bucket(containerName).key(key));
+        String uploadId = initResponse.uploadId();
+
+        client.abortMultipartUpload(b -> b
+                .bucket(containerName).key(key).uploadId(uploadId));
+
+        try (ResponseInputStream<GetObjectResponse> object = client.getObject(
+                b -> b.bucket(containerName).key(key))) {
+            assertThat(object.response().contentLength()).isEqualTo(
+                    BYTE_SOURCE.size());
+            try (InputStream expected = BYTE_SOURCE.openStream()) {
+                assertThat((InputStream) object).hasSameContentAs(expected);
+            }
+        }
+    }
+
+    @Test
+    public void testOverrideResponseHeader() throws Exception {
+        String blobName = "foo";
+        putBlob(containerName, blobName, BYTE_SOURCE);
+
+        String cacheControl = "no-cache";
+        String contentDisposition = "attachment; filename=foo.html";
+        String contentEncoding = "gzip";
+        String contentLanguage = "en";
+        String contentType = "text/html;charset=utf-8";
+        String expires = "Wed, 13 Jul 2016 21:23:51 GMT";
+        long expiresTime = 1468445031000L;
+
+        try (ResponseInputStream<GetObjectResponse> object = client.getObject(
+                b -> b.bucket(containerName).key(blobName)
+                        .responseCacheControl(cacheControl)
+                        .responseContentDisposition(contentDisposition)
+                        .responseContentEncoding(contentEncoding)
+                        .responseContentLanguage(contentLanguage)
+                        .responseContentType(contentType)
+                        .responseExpires(java.time.Instant.ofEpochMilli(
+                                expiresTime)))) {
+            assertThat((InputStream) object).isNotNull();
+            object.transferTo(OutputStream.nullOutputStream());
+
+            GetObjectResponse meta = object.response();
+            assertThat(meta.cacheControl()).isEqualTo(cacheControl);
+            assertThat(meta.contentDisposition()).isEqualTo(contentDisposition);
+            assertThat(meta.contentEncoding()).isEqualTo(contentEncoding);
+            assertThat(meta.contentLanguage()).isEqualTo(contentLanguage);
+            assertThat(meta.contentType()).isEqualTo(contentType);
+            assertThat(meta.expiresString()).isEqualTo(expires);
+        }
+    }
+
+    @Test
+    public void testDeleteMultipleObjectsEmpty() throws Exception {
+        try {
+            client.deleteObjects(b -> b.bucket(containerName)
+                    .delete(d -> d.objects(List.of())));
+            Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+        } catch (S3Exception e) {
+            assertThat(e.awsErrorDetails().errorCode())
+                    .isEqualTo("MalformedXML");
+        }
+    }
+
+    @Test
+    public void testDeleteMultipleObjects() throws Exception {
+        String blobName = "foo";
+
+        // without quiet
+        putBlob(containerName, blobName, BYTE_SOURCE);
+
+        var result = client.deleteObjects(b -> b.bucket(containerName)
+                .delete(d -> d.objects(o -> o.key(blobName))));
+        assertThat(result.deleted()).hasSize(1);
+        assertThat(result.deleted().iterator().next().key()).isEqualTo(blobName);
+
+        // with quiet
+        putBlob(containerName, blobName, BYTE_SOURCE);
+
+        result = client.deleteObjects(b -> b.bucket(containerName)
+                .delete(d -> d.objects(o -> o.key(blobName)).quiet(true)));
+        assertThat(result.deleted()).isEmpty();
+    }
+
+    @Test
+    public void testPartNumberMarker() throws Exception {
+        String blobName = "test-part-number-marker";
+        CreateMultipartUploadResponse result = client.createMultipartUpload(
+                b -> b.bucket(containerName).key(blobName));
+
+        client.listParts(b -> b.bucket(containerName).key(blobName)
+                .uploadId(result.uploadId()).partNumberMarker(0));
+
+        try {
+            client.listParts(b -> b.bucket(containerName).key(blobName)
+                    .uploadId(result.uploadId()).partNumberMarker(1));
+            Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+        } catch (S3Exception e) {
+            assertThat(e.awsErrorDetails().errorCode())
+                    .isEqualTo("NotImplemented");
+        } finally {
+            client.abortMultipartUpload(b -> b.bucket(containerName)
+                    .key(blobName).uploadId(result.uploadId()));
+        }
+    }
+
+    @Test
+    public void testHttpClient() throws Exception {
+        assumeTrue(blobStoreEndpoint.getPort() != MINIO_PORT);
+        // aws-s3-sdk doesn't support jclouds HTTP client
+        assumeTrue(!blobStoreType.equals("aws-s3-sdk"));
+        assumeTrue(!blobStoreType.equals("google-cloud-storage-sdk"));
+
+        String blobName = "blob-name";
+        putBlob(containerName, blobName, BYTE_SOURCE);
+
+        if (Quirks.NO_BLOB_ACCESS_CONTROL.contains(blobStoreType)) {
+            client.putBucketAcl(b -> b.bucket(containerName)
+                    .acl(BucketCannedACL.PUBLIC_READ));
+        } else {
+            client.putObjectAcl(b -> b.bucket(containerName).key(blobName)
+                    .acl(ObjectCannedACL.PUBLIC_READ));
+        }
+
+        HttpClient httpClient = context.utils().http();
+        var uri = new URI(s3Endpoint.getScheme(), s3Endpoint.getUserInfo(),
+                s3Endpoint.getHost(), s3Proxy.getSecurePort(),
+                servicePath + "/" + containerName + "/" + blobName,
+                /*query=*/ null, /*fragment=*/ null);
+        try (InputStream actual = httpClient.get(uri);
+             InputStream expected = BYTE_SOURCE.openStream()) {
+            assertThat(actual).hasSameContentAs(expected);
+        }
+    }
+
+    @Test
+    public void testListBuckets() throws Exception {
+        var builder = ImmutableList.<String>builder();
+        client.listBuckets().buckets()
+                .forEach(b -> builder.add(b.name()));
+        assertThat(builder.build()).contains(containerName);
+    }
+
+    @Test
+    public void testContainerExists() throws Exception {
+        client.headBucket(b -> b.bucket(containerName));
+        try {
+            client.headBucket(b -> b.bucket(createRandomContainerName()));
+            Fail.failBecauseExceptionWasNotThrown(NoSuchBucketException.class);
+        } catch (NoSuchBucketException e) {
+            // expected
+        } catch (S3Exception e) {
+            // some backends return a generic 404 instead of NoSuchBucket
+            assertThat(e.statusCode()).isEqualTo(404);
+        }
+    }
+
+    @Test
+    public void testContainerCreateDelete() throws Exception {
+        assumeTrue(blobStoreEndpoint.getPort() != LOCALSTACK_PORT);
+        // LocalStack in us-east-1 returns 200 OK for duplicate bucket creation (legacy S3 behavior)
+        // https://docs.aws.amazon.com/AmazonS3/latest/API/API_CreateBucket.html
+        assumeTrue(!blobStoreType.equals("aws-s3-sdk"));
+        String containerName2 = createRandomContainerName();
+        client.createBucket(b -> b.bucket(containerName2));
+        try {
+            client.createBucket(b -> b.bucket(containerName2));
+            client.deleteBucket(b -> b.bucket(containerName2));
+            Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+        } catch (S3Exception e) {
+            assertThat(e.awsErrorDetails().errorCode())
+                    .isEqualTo("BucketAlreadyOwnedByYou");
+        }
+    }
+
+    @Test
+    public void testContainerDelete() throws Exception {
+        client.headBucket(b -> b.bucket(containerName));
+        client.deleteBucket(b -> b.bucket(containerName));
+        try {
+            client.headBucket(b -> b.bucket(containerName));
+            Fail.failBecauseExceptionWasNotThrown(NoSuchBucketException.class);
+        } catch (NoSuchBucketException e) {
+            // expected
+        } catch (S3Exception e) {
+            assertThat(e.statusCode()).isEqualTo(404);
+        }
+    }
+
+    private void putBlobAndCheckIt(String blobName) throws Exception {
+        putBlob(containerName, blobName, BYTE_SOURCE);
+
+        try (ResponseInputStream<GetObjectResponse> object = client.getObject(
+                b -> b.bucket(containerName).key(blobName))) {
+            try (InputStream expected = BYTE_SOURCE.openStream()) {
+                assertThat((InputStream) object).hasSameContentAs(expected);
+            }
+        }
+    }
+
+    @Test
+    public void testBlobPutGet() throws Exception {
+        putBlobAndCheckIt("blob");
+        putBlobAndCheckIt("blob%");
+        putBlobAndCheckIt("blob%%");
+    }
+
+    @Test
+    public void testBlobEscape() throws Exception {
+        ListObjectsResponse listing = client.listObjects(
+                b -> b.bucket(containerName));
+        assertThat(listing.contents()).isEmpty();
+
+        putBlobAndCheckIt("blob%");
+
+        listing = client.listObjects(b -> b.bucket(containerName));
+        assertThat(listing.contents()).hasSize(1);
+        assertThat(listing.contents().iterator().next().key())
+                .isEqualTo("blob%");
+    }
+
+    @Test
+    public void testBlobList() throws Exception {
+        ListObjectsResponse listing = client.listObjects(
+                b -> b.bucket(containerName));
+        assertThat(listing.contents()).isEmpty();
+
+        var builder = ImmutableList.<String>builder();
+        putBlob(containerName, "blob1", BYTE_SOURCE);
+        listing = client.listObjects(b -> b.bucket(containerName));
+        listing.contents().forEach(o -> builder.add(o.key()));
+        assertThat(builder.build()).containsOnly("blob1");
+
+        var builder2 = ImmutableList.<String>builder();
+        putBlob(containerName, "blob2", BYTE_SOURCE);
+        listing = client.listObjects(b -> b.bucket(containerName));
+        listing.contents().forEach(o -> builder2.add(o.key()));
+        assertThat(builder2.build()).containsOnly("blob1", "blob2");
+    }
+
+    @Test
+    public void testBlobListRecursive() throws Exception {
+        ListObjectsResponse listing = client.listObjects(
+                b -> b.bucket(containerName));
+        assertThat(listing.contents()).isEmpty();
+
+        putBlob(containerName, "prefix/blob1", BYTE_SOURCE);
+        putBlob(containerName, "prefix/blob2", BYTE_SOURCE);
+
+        var builder = ImmutableList.<String>builder();
+        listing = client.listObjects(b -> b.bucket(containerName)
+                .delimiter("/"));
+        assertThat(listing.contents()).isEmpty();
+        listing.commonPrefixes().forEach(cp -> builder.add(cp.prefix()));
+        assertThat(builder.build()).containsOnly("prefix/");
+
+        var builder2 = ImmutableList.<String>builder();
+        listing = client.listObjects(b -> b.bucket(containerName));
+        listing.contents().forEach(o -> builder2.add(o.key()));
+        assertThat(builder2.build()).containsOnly("prefix/blob1",
+                "prefix/blob2");
+        assertThat(listing.commonPrefixes()).isEmpty();
+    }
+
+    @Test
+    public void testBlobListRecursiveImplicitMarker() throws Exception {
+        assumeTrue(!Quirks.OPAQUE_MARKERS.contains(blobStoreType));
+
+        ListObjectsResponse listing = client.listObjects(
+                b -> b.bucket(containerName));
+        assertThat(listing.contents()).isEmpty();
+
+        putBlob(containerName, "blob1", BYTE_SOURCE);
+        putBlob(containerName, "blob2", BYTE_SOURCE);
+
+        listing = client.listObjects(b -> b.bucket(containerName).maxKeys(1));
+        assertThat(listing.contents()).hasSize(1);
+        assertThat(listing.contents().iterator().next().key()).isEqualTo("blob1");
+
+        listing = client.listObjects(b -> b.bucket(containerName).maxKeys(1)
+                .marker("blob1"));
+        assertThat(listing.contents()).hasSize(1);
+        assertThat(listing.contents().iterator().next().key()).isEqualTo("blob2");
+    }
+
+    @Test
+    public void testBlobListV2() throws Exception {
+        assumeTrue(!Quirks.OPAQUE_MARKERS.contains(blobStoreType));
+
+        for (int i = 1; i < 5; ++i) {
+            putBlob(containerName, String.valueOf(i), BYTE_SOURCE);
+        }
+
+        ListObjectsV2Response result = client.listObjectsV2(b -> b
+                .bucket(containerName).maxKeys(1).startAfter("1"));
+        assertThat(result.continuationToken()).isNullOrEmpty();
+        assertThat(result.startAfter()).isEqualTo("1");
+        if (blobStoreEndpoint.getPort() != MINIO_PORT) {
+            // Minio returns "2[minio_cache:v2,return:]"
+            assertThat(result.nextContinuationToken()).isEqualTo("2");
+        }
+        assertThat(result.isTruncated()).isTrue();
+        assertThat(result.contents()).hasSize(1);
+        assertThat(result.contents().get(0).key()).isEqualTo("2");
+
+        String nextToken = result.nextContinuationToken();
+        result = client.listObjectsV2(b -> b.bucket(containerName).maxKeys(1)
+                .continuationToken(nextToken));
+        if (blobStoreEndpoint.getPort() != MINIO_PORT) {
+            // Minio returns "2[minio_cache:v2,return:]"
+            assertThat(result.continuationToken()).isEqualTo("2");
+            assertThat(result.nextContinuationToken()).isEqualTo("3");
+        }
+        assertThat(result.startAfter()).isNullOrEmpty();
+        assertThat(result.isTruncated()).isTrue();
+        assertThat(result.contents()).hasSize(1);
+        assertThat(result.contents().get(0).key()).isEqualTo("3");
+
+        String nextToken2 = result.nextContinuationToken();
+        result = client.listObjectsV2(b -> b.bucket(containerName).maxKeys(1)
+                .continuationToken(nextToken2));
+        if (blobStoreEndpoint.getPort() != MINIO_PORT) {
+            // Minio returns "3[minio_cache:v2,return:]"
+            assertThat(result.continuationToken()).isEqualTo("3");
+            assertThat(result.nextContinuationToken()).isNull();
+        }
+        assertThat(result.startAfter()).isNullOrEmpty();
+        if (blobStoreEndpoint.getPort() != MINIO_PORT) {
+            // TODO: why does this fail?
+            assertThat(result.isTruncated()).isFalse();
+        }
+        assertThat(result.contents()).hasSize(1);
+        assertThat(result.contents().get(0).key()).isEqualTo("4");
+    }
+
+    @Test
+    public void testBlobMetadata() throws Exception {
+        String blobName = "blob";
+        putBlob(containerName, blobName, BYTE_SOURCE);
+
+        HeadObjectResponse newMetadata = client.headObject(
+                b -> b.bucket(containerName).key(blobName));
+        assertThat(newMetadata.contentLength())
+                .isEqualTo(BYTE_SOURCE.size());
+    }
+
+    @Test
+    public void testBlobRemove() throws Exception {
+        String blobName = "blob";
+        putBlob(containerName, blobName, BYTE_SOURCE);
+        assertThat(client.headObject(
+                b -> b.bucket(containerName).key(blobName))).isNotNull();
+
+        client.deleteObject(b -> b.bucket(containerName).key(blobName));
+        try {
+            client.headObject(b -> b.bucket(containerName).key(blobName));
+            Fail.failBecauseExceptionWasNotThrown(NoSuchKeyException.class);
+        } catch (NoSuchKeyException e) {
+            // expected
+        } catch (S3Exception e) {
+            assertThat(e.statusCode()).isEqualTo(404);
+        }
+
+        client.deleteObject(b -> b.bucket(containerName).key(blobName));
+    }
+
+    @Test
+    public void testDirectoryMarkerWithoutTrailingSlash() throws Exception {
+        // Real S3 distinguishes "foo" from "foo/" as literal keys. The
+        // nio2blob backends use POSIX paths and used to conflate them.
+        assumeTrue(blobStoreType.equals("filesystem-nio2") ||
+                blobStoreType.equals("transient-nio2"));
+
+        String dirName = "testrun-7560";
+        String marker = dirName + "/";
+        client.putObject(b -> b.bucket(containerName).key(marker),
+                RequestBody.empty());
+
+        // sanity: HEAD/GET on the marker itself works
+        assertThat(client.headObject(
+                b -> b.bucket(containerName).key(marker))).isNotNull();
+
+        // HEAD without trailing slash must 404
+        try {
+            client.headObject(b -> b.bucket(containerName).key(dirName));
+            Fail.failBecauseExceptionWasNotThrown(NoSuchKeyException.class);
+        } catch (NoSuchKeyException e) {
+            // expected
+        } catch (S3Exception e) {
+            assertThat(e.statusCode()).isEqualTo(404);
+        }
+
+        // GET without trailing slash must 404
+        try {
+            client.getObject(b -> b.bucket(containerName).key(dirName));
+            Fail.failBecauseExceptionWasNotThrown(NoSuchKeyException.class);
+        } catch (NoSuchKeyException e) {
+            // expected
+        } catch (S3Exception e) {
+            assertThat(e.statusCode()).isEqualTo(404);
+        }
+
+        // CopyObject with non-slash source must 404
+        try {
+            client.copyObject(b -> b.sourceBucket(containerName)
+                    .sourceKey(dirName)
+                    .destinationBucket(containerName)
+                    .destinationKey("copy-dest"));
+            Fail.failBecauseExceptionWasNotThrown(NoSuchKeyException.class);
+        } catch (NoSuchKeyException e) {
+            // expected
+        } catch (S3Exception e) {
+            assertThat(e.statusCode()).isEqualTo(404);
+        }
+
+        // DELETE without trailing slash must NOT remove the marker.
+        // (S3 DeleteObject is idempotent, so the call itself succeeds.)
+        client.deleteObject(b -> b.bucket(containerName).key(dirName));
+        assertThat(client.headObject(
+                b -> b.bucket(containerName).key(marker))).isNotNull();
+    }
+
+    @Test
+    public void testSinglepartUploadJettyCachedHeader() throws Exception {
+        String blobName = "singlepart-upload-jetty-cached";
+        String contentType = "text/plain";
+
+        client.putObject(b -> b.bucket(containerName).key(blobName)
+                        .contentType(contentType),
+                RequestBody.fromInputStream(BYTE_SOURCE.openStream(),
+                        BYTE_SOURCE.size()));
+
+        try (ResponseInputStream<GetObjectResponse> object = client.getObject(
+                b -> b.bucket(containerName).key(blobName))) {
+            try (InputStream expected = BYTE_SOURCE.openStream()) {
+                assertThat((InputStream) object).hasSameContentAs(expected);
+            }
+            assertThat(object.response().contentType()).isEqualTo(contentType);
+        }
+    }
+
+    @Test
+    public void testSinglepartUpload() throws Exception {
+        String blobName = "singlepart-upload";
+        String cacheControl = "max-age=3600";
+        String contentDisposition = "attachment; filename=new.jpg";
+        String contentEncoding = "gzip";
+        String contentLanguage = "fr";
+        String contentType = "audio/mp4";
+        var userMetadata = Map.of(
+                "key1", "value1",
+                "key2", "value2");
+
+        client.putObject(b -> {
+            b.bucket(containerName).key(blobName).contentType(contentType)
+                    .metadata(userMetadata);
+            if (!Quirks.NO_CACHE_CONTROL_SUPPORT.contains(blobStoreType)) {
+                b.cacheControl(cacheControl);
+            }
+            if (!Quirks.NO_CONTENT_DISPOSITION.contains(blobStoreType)) {
+                b.contentDisposition(contentDisposition);
+            }
+            if (!Quirks.NO_CONTENT_ENCODING.contains(blobStoreType)) {
+                b.contentEncoding(contentEncoding);
+            }
+            if (!Quirks.NO_CONTENT_LANGUAGE.contains(blobStoreType)) {
+                b.contentLanguage(contentLanguage);
+            }
+        }, RequestBody.fromInputStream(BYTE_SOURCE.openStream(),
+                BYTE_SOURCE.size()));
+
+        try (ResponseInputStream<GetObjectResponse> object = client.getObject(
+                b -> b.bucket(containerName).key(blobName))) {
+            try (InputStream expected = BYTE_SOURCE.openStream()) {
+                assertThat((InputStream) object).hasSameContentAs(expected);
+            }
+            GetObjectResponse meta = object.response();
+            if (!Quirks.NO_CACHE_CONTROL_SUPPORT.contains(blobStoreType)) {
+                assertThat(meta.cacheControl()).isEqualTo(cacheControl);
+            }
+            if (!Quirks.NO_CONTENT_DISPOSITION.contains(blobStoreType)) {
+                assertThat(meta.contentDisposition()).isEqualTo(
+                        contentDisposition);
+            }
+            if (!Quirks.NO_CONTENT_ENCODING.contains(blobStoreType)) {
+                assertThat(meta.contentEncoding()).isEqualTo(contentEncoding);
+            }
+            if (!Quirks.NO_CONTENT_LANGUAGE.contains(blobStoreType)) {
+                assertThat(meta.contentLanguage()).isEqualTo(contentLanguage);
+            }
+            assertThat(meta.contentType()).isEqualTo(contentType);
+            assertThat(meta.metadata()).isEqualTo(userMetadata);
+        }
+    }
+
+    // TODO: fails for GCS (jclouds not implemented)
+    @Test
+    public void testMultipartUpload() throws Exception {
+        String blobName = "multipart-upload";
+        String cacheControl = "max-age=3600";
+        String contentDisposition = "attachment; filename=new.jpg";
+        String contentEncoding = "gzip";
+        String contentLanguage = "fr";
+        String contentType = "audio/mp4";
+        var userMetadata = Map.of(
+                "key1", "value1",
+                "key2", "value2");
+
+        CreateMultipartUploadResponse result = client.createMultipartUpload(
+                b -> {
+                    b.bucket(containerName).key(blobName)
+                            .contentType(contentType).metadata(userMetadata);
+                    if (!Quirks.NO_CACHE_CONTROL_SUPPORT.contains(
+                            blobStoreType)) {
+                        b.cacheControl(cacheControl);
+                    }
+                    if (!Quirks.NO_CONTENT_DISPOSITION.contains(blobStoreType)) {
+                        b.contentDisposition(contentDisposition);
+                    }
+                    if (!Quirks.NO_CONTENT_ENCODING.contains(blobStoreType)) {
+                        b.contentEncoding(contentEncoding);
+                    }
+                    if (!Quirks.NO_CONTENT_LANGUAGE.contains(blobStoreType)) {
+                        b.contentLanguage(contentLanguage);
+                    }
+                });
+
+        ByteSource byteSource = TestUtils.randomByteSource().slice(
+                0, MINIMUM_MULTIPART_SIZE + 1);
+        ByteSource byteSource1 = byteSource.slice(0, MINIMUM_MULTIPART_SIZE);
+        ByteSource byteSource2 = byteSource.slice(MINIMUM_MULTIPART_SIZE, 1);
+        UploadPartResponse part1 = client.uploadPart(b -> b
+                .bucket(containerName).key(blobName)
+                .uploadId(result.uploadId()).partNumber(1),
+                RequestBody.fromInputStream(byteSource1.openStream(),
+                        byteSource1.size()));
+        UploadPartResponse part2 = client.uploadPart(b -> b
+                .bucket(containerName).key(blobName)
+                .uploadId(result.uploadId()).partNumber(2),
+                RequestBody.fromInputStream(byteSource2.openStream(),
+                        byteSource2.size()));
+
+        client.completeMultipartUpload(b -> b
+                .bucket(containerName).key(blobName)
+                .uploadId(result.uploadId())
+                .multipartUpload(CompletedMultipartUpload.builder()
+                        .parts(
+                                CompletedPart.builder().partNumber(1)
+                                        .eTag(part1.eTag()).build(),
+                                CompletedPart.builder().partNumber(2)
+                                        .eTag(part2.eTag()).build())
+                        .build()));
+        ListObjectsResponse listing = client.listObjects(
+                b -> b.bucket(containerName));
+        assertThat(listing.contents()).hasSize(1);
+
+        try (ResponseInputStream<GetObjectResponse> object = client.getObject(
+                b -> b.bucket(containerName).key(blobName))) {
+            try (InputStream expected = byteSource.openStream()) {
+                assertThat((InputStream) object).hasSameContentAs(expected);
+            }
+            GetObjectResponse meta = object.response();
+            if (!Quirks.NO_CACHE_CONTROL_SUPPORT.contains(blobStoreType)) {
+                assertThat(meta.cacheControl()).isEqualTo(cacheControl);
+            }
+            if (!Quirks.NO_CONTENT_DISPOSITION.contains(blobStoreType)) {
+                assertThat(meta.contentDisposition()).isEqualTo(
+                        contentDisposition);
+            }
+            if (!Quirks.NO_CONTENT_ENCODING.contains(blobStoreType)) {
+                assertThat(meta.contentEncoding()).isEqualTo(contentEncoding);
+            }
+            if (!Quirks.NO_CONTENT_LANGUAGE.contains(blobStoreType)) {
+                assertThat(meta.contentLanguage()).isEqualTo(contentLanguage);
+            }
+            assertThat(meta.contentType()).isEqualTo(contentType);
+            assertThat(meta.metadata()).isEqualTo(userMetadata);
+        }
+    }
+
+    // this test runs for several minutes
+    @Disabled
+    @Test
+    public void testMaximumMultipartUpload() throws Exception {
+        // skip with remote blobstores to avoid excessive run-times
+        assumeTrue(blobStoreType.equals("filesystem") ||
+                blobStoreType.equals("transient"));
+
+        String blobName = "multipart-upload";
+        int numParts = 32;
+        long partSize = MINIMUM_MULTIPART_SIZE;
+        ByteSource byteSource = TestUtils.randomByteSource().slice(
+                0, partSize * numParts);
+
+        CreateMultipartUploadResponse result = client.createMultipartUpload(
+                b -> b.bucket(containerName).key(blobName));
+        var parts = ImmutableList.<CompletedPart>builder();
+
+        for (int i = 0; i < numParts; ++i) {
+            ByteSource partByteSource = byteSource.slice(
+                    i * partSize, partSize);
+            int partNumber = i + 1;
+            UploadPartResponse partResult = client.uploadPart(b -> b
+                    .bucket(containerName).key(blobName)
+                    .uploadId(result.uploadId()).partNumber(partNumber),
+                    RequestBody.fromInputStream(partByteSource.openStream(),
+                            partByteSource.size()));
+            parts.add(CompletedPart.builder().partNumber(partNumber)
+                    .eTag(partResult.eTag()).build());
+        }
+
+        client.completeMultipartUpload(b -> b
+                .bucket(containerName).key(blobName)
+                .uploadId(result.uploadId())
+                .multipartUpload(CompletedMultipartUpload.builder()
+                        .parts(parts.build()).build()));
+        ListObjectsResponse listing = client.listObjects(
+                b -> b.bucket(containerName));
+        assertThat(listing.contents()).hasSize(1);
+
+        try (ResponseInputStream<GetObjectResponse> object = client.getObject(
+                b -> b.bucket(containerName).key(blobName))) {
+            assertThat(object.response().contentLength()).isEqualTo(
+                    partSize * numParts);
+            try (InputStream expected = byteSource.openStream()) {
+                assertThat((InputStream) object).hasSameContentAs(expected);
+            }
+        }
+    }
+
+    @Test
+    public void testMultipartUploadAbort() throws Exception {
+        assumeTrue(!blobStoreType.equals("google-cloud-storage"));
+        // TODO: fixed in jclouds 2.6.1
+        assumeTrue(blobStoreEndpoint.getPort() != MINIO_PORT);
+
+        String blobName = "multipart-upload-abort";
+        ByteSource byteSource = TestUtils.randomByteSource().slice(
+                0, MINIMUM_MULTIPART_SIZE);
+
+        CreateMultipartUploadResponse result = client.createMultipartUpload(
+                b -> b.bucket(containerName).key(blobName));
+
+        // TODO: google-cloud-storage and openstack-swift cannot list multipart
+        // uploads
+        var multipartListing = client.listMultipartUploads(
+                b -> b.bucket(containerName));
+        assertThat(multipartListing.uploads()).hasSize(1);
+
+        var partListing = client.listParts(b -> b.bucket(containerName)
+                .key(blobName).uploadId(result.uploadId()));
+        assertThat(partListing.parts()).isEmpty();
+
+        client.uploadPart(b -> b.bucket(containerName).key(blobName)
+                        .uploadId(result.uploadId()).partNumber(1),
+                RequestBody.fromInputStream(byteSource.openStream(),
+                        byteSource.size()));
+
+        multipartListing = client.listMultipartUploads(
+                b -> b.bucket(containerName));
+        assertThat(multipartListing.uploads()).hasSize(1);
+
+        partListing = client.listParts(b -> b.bucket(containerName)
+                .key(blobName).uploadId(result.uploadId()));
+        assertThat(partListing.parts()).hasSize(1);
+
+        client.abortMultipartUpload(b -> b.bucket(containerName).key(blobName)
+                .uploadId(result.uploadId()));
+
+        multipartListing = client.listMultipartUploads(
+                b -> b.bucket(containerName));
+        assertThat(multipartListing.uploads()).isEmpty();
+
+        ListObjectsResponse listing = client.listObjects(
+                b -> b.bucket(containerName));
+        assertThat(listing.contents()).isEmpty();
+    }
+
+    // TODO: Fails since B2 returns the Cache-Control header on reads but does
+    // not accept it on writes.
+    @Test
+    public void testCopyObjectPreserveMetadata() throws Exception {
+        if (blobStoreType.equals("azureblob") ||
+                blobStoreType.equals("azureblob-sdk")) {
+            // Azurite does not support copying blobs
+            assumeTrue(!blobStoreEndpoint.getHost().equals("127.0.0.1"));
+        }
+
+        String fromName = "from-name";
+        String toName = "to-name";
+        String cacheControl = "max-age=3600";
+        String contentDisposition = "attachment; filename=old.jpg";
+        String contentEncoding = "gzip";
+        String contentLanguage = "en";
+        String contentType = "audio/ogg";
+        var userMetadata = Map.of(
+                "key1", "value1",
+                "key2", "value2");
+
+        client.putObject(b -> {
+            b.bucket(containerName).key(fromName).contentType(contentType)
+                    .metadata(userMetadata);
+            if (!Quirks.NO_CACHE_CONTROL_SUPPORT.contains(blobStoreType)) {
+                b.cacheControl(cacheControl);
+            }
+            if (!Quirks.NO_CONTENT_DISPOSITION.contains(blobStoreType)) {
+                b.contentDisposition(contentDisposition);
+            }
+            if (!Quirks.NO_CONTENT_ENCODING.contains(blobStoreType)) {
+                b.contentEncoding(contentEncoding);
+            }
+            if (!Quirks.NO_CONTENT_LANGUAGE.contains(blobStoreType)) {
+                b.contentLanguage(contentLanguage);
+            }
+        }, RequestBody.fromInputStream(BYTE_SOURCE.openStream(),
+                BYTE_SOURCE.size()));
+
+        client.copyObject(b -> b.sourceBucket(containerName).sourceKey(fromName)
+                .destinationBucket(containerName).destinationKey(toName));
+
+        try (ResponseInputStream<GetObjectResponse> object = client.getObject(
+                b -> b.bucket(containerName).key(toName))) {
+            try (InputStream expected = BYTE_SOURCE.openStream()) {
+                assertThat((InputStream) object).hasSameContentAs(expected);
+            }
+            GetObjectResponse meta = object.response();
+            assertThat(meta.contentLength()).isEqualTo(BYTE_SOURCE.size());
+            if (!Quirks.NO_CACHE_CONTROL_SUPPORT.contains(blobStoreType)) {
+                assertThat(meta.cacheControl()).isEqualTo(cacheControl);
+            }
+            if (!Quirks.NO_CONTENT_DISPOSITION.contains(blobStoreType)) {
+                assertThat(meta.contentDisposition()).isEqualTo(
+                        contentDisposition);
+            }
+            if (!Quirks.NO_CONTENT_ENCODING.contains(blobStoreType)) {
+                assertThat(meta.contentEncoding()).isEqualTo(contentEncoding);
+            }
+            if (!Quirks.NO_CONTENT_LANGUAGE.contains(blobStoreType)) {
+                assertThat(meta.contentLanguage()).isEqualTo(contentLanguage);
+            }
+            assertThat(meta.contentType()).isEqualTo(contentType);
+            assertThat(meta.metadata()).isEqualTo(userMetadata);
+        }
+    }
+
+    @Test
+    public void testCopyObjectReplaceMetadata() throws Exception {
+        if (blobStoreType.equals("azureblob") ||
+                blobStoreType.equals("azureblob-sdk")) {
+            // Azurite does not support copying blobs
+            assumeTrue(!blobStoreEndpoint.getHost().equals("127.0.0.1"));
+        }
+
+        String fromName = "from-name";
+        String toName = "to-name";
+
+        client.putObject(b -> {
+            b.bucket(containerName).key(fromName).contentType("audio/ogg")
+                    .metadata(Map.of("key1", "value1", "key2", "value2"));
+            if (!Quirks.NO_CACHE_CONTROL_SUPPORT.contains(blobStoreType)) {
+                b.cacheControl("max-age=3600");
+            }
+            if (!Quirks.NO_CONTENT_DISPOSITION.contains(blobStoreType)) {
+                b.contentDisposition("attachment; filename=old.jpg");
+            }
+            if (!Quirks.NO_CONTENT_ENCODING.contains(blobStoreType)) {
+                b.contentEncoding("compress");
+            }
+            if (!Quirks.NO_CONTENT_LANGUAGE.contains(blobStoreType)) {
+                b.contentLanguage("en");
+            }
+        }, RequestBody.fromInputStream(BYTE_SOURCE.openStream(),
+                BYTE_SOURCE.size()));
+
+        String cacheControl = "max-age=1800";
+        String contentDisposition = "attachment; filename=new.jpg";
+        String contentEncoding = "gzip";
+        String contentLanguage = "fr";
+        String contentType = "audio/mp4";
+        var userMetadata = Map.of(
+                "key3", "value3",
+                "key4", "value4");
+        client.copyObject(b -> {
+            b.sourceBucket(containerName).sourceKey(fromName)
+                    .destinationBucket(containerName).destinationKey(toName)
+                    .metadataDirective(software.amazon.awssdk.services.s3.model
+                            .MetadataDirective.REPLACE)
+                    .contentType(contentType).metadata(userMetadata);
+            if (!Quirks.NO_CACHE_CONTROL_SUPPORT.contains(blobStoreType)) {
+                b.cacheControl(cacheControl);
+            }
+            if (!Quirks.NO_CONTENT_DISPOSITION.contains(blobStoreType)) {
+                b.contentDisposition(contentDisposition);
+            }
+            if (!Quirks.NO_CONTENT_ENCODING.contains(blobStoreType)) {
+                b.contentEncoding(contentEncoding);
+            }
+            if (!Quirks.NO_CONTENT_LANGUAGE.contains(blobStoreType)) {
+                b.contentLanguage(contentLanguage);
+            }
+        });
+
+        try (ResponseInputStream<GetObjectResponse> object = client.getObject(
+                b -> b.bucket(containerName).key(toName))) {
+            try (InputStream expected = BYTE_SOURCE.openStream()) {
+                assertThat((InputStream) object).hasSameContentAs(expected);
+            }
+            GetObjectResponse meta = object.response();
+            if (!Quirks.NO_CACHE_CONTROL_SUPPORT.contains(blobStoreType)) {
+                assertThat(meta.cacheControl()).isEqualTo(cacheControl);
+            }
+            if (!Quirks.NO_CONTENT_DISPOSITION.contains(blobStoreType)) {
+                assertThat(meta.contentDisposition()).isEqualTo(
+                        contentDisposition);
+            }
+            if (!Quirks.NO_CONTENT_ENCODING.contains(blobStoreType)) {
+                assertThat(meta.contentEncoding()).isEqualTo(contentEncoding);
+            }
+            if (!Quirks.NO_CONTENT_LANGUAGE.contains(blobStoreType)) {
+                assertThat(meta.contentLanguage()).isEqualTo(contentLanguage);
+            }
+            assertThat(meta.contentType()).isEqualTo(contentType);
+            assertThat(meta.metadata()).isEqualTo(userMetadata);
+        }
+    }
+
+    @Test
+    public void testConditionalGet() throws Exception {
+        assumeTrue(!blobStoreType.equals("b2"));
+        // TODO:
+        assumeTrue(!blobStoreType.equals("google-cloud-storage-sdk"));
+
+        String blobName = "blob-name";
+        PutObjectResponse result = client.putObject(b -> b.bucket(containerName)
+                        .key(blobName),
+                RequestBody.fromInputStream(BYTE_SOURCE.openStream(),
+                        BYTE_SOURCE.size()));
+
+        try (ResponseInputStream<GetObjectResponse> object = client.getObject(
+                b -> b.bucket(containerName).key(blobName)
+                        .ifMatch(result.eTag()))) {
+            assertThat((InputStream) object).isNotNull();
+            object.transferTo(OutputStream.nullOutputStream());
+        }
+
+        try {
+            client.getObject(b -> b.bucket(containerName).key(blobName)
+                    .ifNoneMatch(result.eTag()));
+            Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+        } catch (S3Exception e) {
+            // 304 Not Modified
+            assertThat(e.statusCode()).isEqualTo(304);
+        }
+    }
+
+    @Test
+    public void testStorageClass() throws Exception {
+        // Minio only supports STANDARD and REDUCED_REDUNDANCY
+        assumeTrue(blobStoreEndpoint.getPort() != MINIO_PORT);
+        // TODO:
+        assumeTrue(!blobStoreType.equals("google-cloud-storage-sdk"));
+        String blobName = "test-storage-class";
+        client.putObject(b -> b.bucket(containerName).key(blobName)
+                        .storageClass(StorageClass.STANDARD_IA),
+                RequestBody.fromInputStream(BYTE_SOURCE.openStream(),
+                        BYTE_SOURCE.size()));
+        HeadObjectResponse meta = client.headObject(
+                b -> b.bucket(containerName).key(blobName));
+        assertThat(meta.storageClassAsString()).isEqualTo("STANDARD_IA");
+    }
+
+    @Test
+    public void testGetObjectRange() throws Exception {
+        var blobName = "test-range";
+        var byteSource = TestUtils.randomByteSource().slice(0, 1024);
+        client.putObject(b -> b.bucket(containerName).key(blobName),
+                RequestBody.fromInputStream(byteSource.openStream(),
+                        byteSource.size()));
+
+        try (ResponseInputStream<GetObjectResponse> object = client.getObject(
+                b -> b.bucket(containerName).key(blobName)
+                        .range("bytes=42-101"))) {
+            assertThat(object.response().contentLength()).isEqualTo(
+                    101 - 42 + 1);
+            try (var expected = byteSource.slice(42, 101 - 42 + 1)
+                    .openStream()) {
+                assertThat((InputStream) object).hasSameContentAs(expected);
+            }
+        }
+    }
+
+    @Test
+    public void testUnknownHeader() throws Exception {
+        String blobName = "test-unknown-header";
+        try {
+            client.putObject(b -> b.bucket(containerName).key(blobName)
+                            .tagging(Tagging.builder().tagSet(List.of())
+                                    .build()),
+                    RequestBody.fromInputStream(BYTE_SOURCE.openStream(),
+                            BYTE_SOURCE.size()));
+            Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+        } catch (S3Exception e) {
+            assertThat(e.awsErrorDetails().errorCode())
+                    .isEqualTo("NotImplemented");
+        }
+    }
+
+    @Test
+    public void testGetBucketPolicy() throws Exception {
+        try {
+            client.getBucketPolicy(b -> b.bucket(containerName));
+            Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+        } catch (S3Exception e) {
+            assertThat(e.awsErrorDetails().errorCode())
+                    .isEqualTo("NoSuchPolicy");
+        }
+    }
+
+    @Test
+    public void testUnknownParameter() throws Exception {
+        try {
+            client.putBucketLogging(b -> b.bucket(containerName)
+                    .bucketLoggingStatus(s -> { }));
+            Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+        } catch (S3Exception e) {
+            assertThat(e.awsErrorDetails().errorCode())
+                    .isEqualTo("NotImplemented");
+        }
+    }
+
+    @Test
+    public void testBlobStoreLocator() throws Exception {
+        // The test builds a second BlobStoreContext without supplying any
+        // properties; only the in-memory backends work without config.
+        assumeTrue(blobStoreType.equals("transient") ||
+                blobStoreType.equals("transient-nio2"));
+        final BlobStore blobStore1 = context.getBlobStore();
+        final BlobStore blobStore2 = ContextBuilder
+                .newBuilder(blobStoreType)
+                .credentials("other-identity", "credential")
+                .build(BlobStoreContext.class)
+                .getBlobStore();
+        s3Proxy.setBlobStoreLocator(new BlobStoreLocator() {
+            @Override
+            public Map.@Nullable Entry<String, BlobStore> locateBlobStore(
+                    String identity, String container, String blob) {
+                if (identity.equals(awsCreds.accessKeyId())) {
+                    return Map.entry(awsCreds.secretAccessKey(), blobStore1);
+                } else if (identity.equals("other-identity")) {
+                    return Map.entry("credential", blobStore2);
+                } else {
+                    return null;
+                }
+            }
+        });
+
+        // check first access key
+        var buckets = client.listBuckets().buckets();
+        assertThat(buckets).hasSize(1);
+        assertThat(buckets.get(0).name()).isEqualTo(containerName);
+
+        // check second access key
+        client.close();
+        client = buildClient(AwsBasicCredentials.create("other-identity",
+                "credential"));
+        buckets = client.listBuckets().buckets();
+        assertThat(buckets).isEmpty();
+
+        // check invalid access key
+        client.close();
+        client = buildClient(AwsBasicCredentials.create("bad-identity",
+                "credential"));
+        try {
+            client.listBuckets();
+            Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+        } catch (S3Exception e) {
+            assertThat(e.awsErrorDetails().errorCode())
+                    .isEqualTo("InvalidAccessKeyId");
+        }
+    }
+
+    @Test
+    public void testCopyRelativePath() throws Exception {
+        assumeTrue(!blobStoreType.equals("azureblob-sdk"));
+        try {
+            client.copyObject(b -> b.sourceBucket(containerName)
+                    .sourceKey("../evil.txt").destinationBucket(containerName)
+                    .destinationKey("good.txt"));
+            Fail.failBecauseExceptionWasNotThrown(AwsServiceException.class);
+        } catch (AwsServiceException | SdkClientException e) {
+            // expected
+        }
+    }
+
+    @Test
+    public void testDeleteRelativePath() throws Exception {
+        try {
+            client.deleteObject(b -> b.bucket(containerName)
+                    .key("../evil.txt"));
+            if (blobStoreType.equals("filesystem") ||
+                    blobStoreType.equals("filesystem-nio2") ||
+                    blobStoreType.equals("transient-nio2")) {
+                Fail.failBecauseExceptionWasNotThrown(
+                        AwsServiceException.class);
+            }
+        } catch (AwsServiceException | SdkClientException e) {
+            // expected
+        }
+    }
+
+    @Test
+    public void testGetRelativePath() throws Exception {
+        try {
+            client.getObject(b -> b.bucket(containerName).key("../evil.txt"));
+            Fail.failBecauseExceptionWasNotThrown(AwsServiceException.class);
+        } catch (AwsServiceException | SdkClientException e) {
+            // expected
+        }
+    }
+
+    @Test
+    public void testPutRelativePath() throws Exception {
+        try {
+            client.putObject(b -> b.bucket(containerName).key("../evil.txt"),
+                    RequestBody.fromInputStream(BYTE_SOURCE.openStream(),
+                            BYTE_SOURCE.size()));
+            if (blobStoreType.equals("filesystem") ||
+                    blobStoreType.equals("filesystem-nio2") ||
+                    blobStoreType.equals("transient-nio2")) {
+                Fail.failBecauseExceptionWasNotThrown(
+                        AwsServiceException.class);
+            }
+        } catch (AwsServiceException | SdkClientException e) {
+            // expected
+        }
+    }
+
+    @Test
+    public void testListRelativePath() throws Exception {
+        assumeTrue(!blobStoreType.equals("filesystem"));
+        try {
+            client.listObjects(b -> b.bucket(containerName)
+                    .prefix("../evil/"));
+            if (blobStoreType.equals("filesystem") ||
+                    blobStoreType.equals("filesystem-nio2") ||
+                    blobStoreType.equals("transient-nio2")) {
+                Fail.failBecauseExceptionWasNotThrown(
+                        AwsServiceException.class);
+            }
+        } catch (AwsServiceException | SdkClientException e) {
+            // expected
+        }
+    }
+
+    private static final class NullX509TrustManager
+            implements X509TrustManager {
+        @Override
+        @Nullable
+        public X509Certificate[] getAcceptedIssuers() {
+            return null;
+        }
+
+        @Override
+        public void checkClientTrusted(X509Certificate[] certs,
+                String authType) {
+        }
+
+        @Override
+        public void checkServerTrusted(X509Certificate[] certs,
+                String authType) {
+        }
+    }
+
+    static void disableSslVerification() {
+        try {
+            // Create a trust manager that does not validate certificate chains
+            var trustAllCerts = new TrustManager[] {
+                new NullX509TrustManager() };
+
+            // Install the all-trusting trust manager
+            SSLContext sc = SSLContext.getInstance("SSL");
+            sc.init(null, trustAllCerts, new java.security.SecureRandom());
+            HttpsURLConnection.setDefaultSSLSocketFactory(
+                    sc.getSocketFactory());
+
+            // Create all-trusting host name verifier
+            var allHostsValid = new HostnameVerifier() {
+                @Override
+                public boolean verify(String hostname, SSLSession session) {
+                    return true;
+                }
+            };
+
+            // Install the all-trusting host verifier
+            HttpsURLConnection.setDefaultHostnameVerifier(allHostsValid);
+        } catch (KeyManagementException | NoSuchAlgorithmException e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    static String createRandomContainerName() {
+        return "s3proxy-" + new Random().nextInt(Integer.MAX_VALUE);
+    }
+}
